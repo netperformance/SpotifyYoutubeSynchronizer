@@ -6,6 +6,8 @@ from . import config, db, spotify, youtube, matching, llm
 
 # In-Memory-Jobs (Single-User-Betrieb)
 JOBS: dict[str, dict] = {}
+# Zuletzt gestarteter Job - damit die UI nach einem Neuladen der Seite weiter anzeigen kann
+LATEST_JOB_ID: str | None = None
 # Abbruch-Flags getrennt halten (Set ist nicht JSON-serialisierbar)
 CANCEL: dict[str, dict] = {}
 
@@ -30,11 +32,14 @@ def new_job(playlists: list[dict]) -> str:
         "queue": [
             {"spotify_id": p["id"], "name": p.get("name") or p["id"],
              "status": "queued", "added": 0, "removed": 0,
-             "cached": 0, "searched": 0, "review": 0, "error": None}
+             "cached": 0, "searched": 0, "review": 0, "skipped": 0,
+             "total": 0, "processed": 0, "phase": "", "error": None}
             for p in playlists
         ],
     }
     CANCEL[jid] = {"all": False, "ids": set()}
+    global LATEST_JOB_ID
+    LATEST_JOB_ID = jid
     return jid
 
 
@@ -56,6 +61,13 @@ def _cancelled(job_id: str, playlist_id: str) -> bool:
 
 def _log(job: dict, msg: str) -> None:
     job["log"].append(msg)
+
+
+def _is_auth_error(e: Exception) -> bool:
+    """Anmeldung bei YouTube oder Spotify fehlt/ist ungueltig - betrifft den ganzen Job."""
+    if isinstance(e, youtube.AuthError):
+        return True
+    return isinstance(e, spotify.SpotifyApiError) and e.status_code == 401
 
 
 def _friendly_message(e: Exception) -> str:
@@ -83,6 +95,11 @@ async def run_sync(job_id: str, remove_extras: bool, min_confidence: float,
                 # Tageskontingent betrifft den ganzen Job, nicht nur diese Playlist -> abbrechen.
                 raise
             except Exception as e:  # noqa: BLE001
+                if _is_auth_error(e):
+                    # Anmeldung ungueltig -> alle weiteren Listen wuerden genauso scheitern.
+                    item["status"] = "error"
+                    item["error"] = str(e)
+                    raise
                 # Fehler bei genau dieser Playlist isolieren, Rest der Warteschlange läuft weiter.
                 message = _friendly_message(e)
                 item["status"] = "error"
@@ -104,21 +121,27 @@ async def run_sync(job_id: str, remove_extras: bool, min_confidence: float,
         else:
             job["state"] = "done"
             _log(job, "✓ Alle ausgewählten Listen verarbeitet.")
-    except youtube.QuotaExceeded as e:
-        for it in job["queue"]:
-            if it["status"] == "running":
-                it["status"] = "stopped"
-        job["state"] = "quota"
-        job["error"] = str(e)
-        _log(job, f"⚠ {e} Cache bleibt erhalten – morgen erneut „Synchronisieren“ drücken, "
-                  f"erledigte Lieder werden übersprungen.")
     except Exception as e:  # noqa: BLE001
+        whole_job = isinstance(e, youtube.QuotaExceeded) or _is_auth_error(e)
         for it in job["queue"]:
             if it["status"] == "running":
-                it["status"] = "error"
-        job["state"] = "error"
-        job["error"] = _friendly_message(e)
-        _log(job, f"✗ Fehler: {job['error']}")
+                it["status"] = "stopped" if whole_job else "error"
+            elif whole_job and it["status"] == "queued":
+                # Restliche Listen wuerden genauso scheitern -> gar nicht erst starten.
+                it["status"] = "stopped"
+        if isinstance(e, youtube.QuotaExceeded):
+            job["state"] = "quota"
+            job["error"] = str(e)
+            _log(job, f"⚠ {e} Cache bleibt erhalten – morgen erneut „Synchronisieren“ drücken, "
+                      f"erledigte Lieder werden übersprungen.")
+        elif whole_job:
+            job["state"] = "error"
+            job["error"] = f"Sync abgebrochen: {e}"
+            _log(job, f"✗ {job['error']}")
+        else:
+            job["state"] = "error"
+            job["error"] = _friendly_message(e)
+            _log(job, f"✗ Fehler: {job['error']}")
     finally:
         job["quota_used_today"] = db.quota_used_today()
 
@@ -131,6 +154,9 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
     _log(job, f"▶ Playlist „{name}“ …")
 
     tracks = await spotify.get_playlist_tracks(spid)
+    db.save_playlist_snapshot(spid, name, tracks)
+    item["total"] = len(tracks)
+    item["phase"] = "matching"
     _log(job, f"  {len(tracks)} Tracks aus Spotify geladen.")
 
     marker = config.SYNC_MARKER.format(spotify_id=spid)
@@ -144,6 +170,7 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
     db.save_playlist_map(spid, yt_pl)
 
     desired_video_ids: list[str] = []
+    track_for_vid: dict[str, dict] = {}
     for tr in tracks:
         if _cancelled(job_id, spid):
             item["status"] = "cancelled"
@@ -155,8 +182,10 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
             item["cached"] += 1
         elif source == "search":
             item["searched"] += 1
+        item["processed"] += 1
         if certain and vid:
             desired_video_ids.append(vid)
+            track_for_vid.setdefault(vid, tr)
         else:
             item["review"] += 1
             job["needs_review"].append({
@@ -164,6 +193,7 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
                 "spotify_track_id": tr["id"], "confidence": conf,
             })
 
+    item["phase"] = "writing"
     current = await youtube.playlist_items(yt_pl)
     current_vids = {c["video_id"] for c in current}
     desired_set = set(desired_video_ids)
@@ -175,7 +205,19 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
             job["quota_used_today"] = db.quota_used_today()
             return
         if vid not in current_vids:
-            await youtube.add_to_playlist(yt_pl, vid)
+            try:
+                await youtube.add_to_playlist(yt_pl, vid)
+            except youtube.VideoUnavailable:
+                # Video gibt es nicht mehr -> Cache verwerfen (naechster Sync sucht neu),
+                # Lied ueberspringen und als "zu pruefen" markieren.
+                tr = track_for_vid.get(vid)
+                desired_set.discard(vid)
+                item["skipped"] += 1
+                if tr:
+                    db.forget_match(tr["id"])
+                    _log(job, f"  ⚠ Video für „{tr['artist']} – {tr['name']}“ nicht mehr verfügbar, "
+                              f"übersprungen (wird beim nächsten Sync neu gesucht).")
+                continue
             current_vids.add(vid)
             item["added"] += 1
             job["quota_used_today"] = db.quota_used_today()
@@ -189,6 +231,7 @@ async def _sync_one(job, job_id, item, remove_extras, min_confidence, use_ai=Fal
                 item["removed"] += 1
                 job["quota_used_today"] = db.quota_used_today()
 
+    item["phase"] = ""
     if item["status"] != "cancelled":
         item["status"] = "done"
     _log(job, f"  ✓ „{name}“: +{item['added']} / -{item['removed']}, "

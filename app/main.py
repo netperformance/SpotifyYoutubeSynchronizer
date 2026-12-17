@@ -1,23 +1,67 @@
 """FastAPI-App: OAuth-Flows, REST-API fuer die UI, Auslieferung der Web-UI."""
+import asyncio
 import secrets
+import urllib.parse
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import RedirectResponse, FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import RedirectResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from . import config, db, spotify, youtube, sync, llm
 
-app = FastAPI(title="Spotify → YouTube Sync")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    db.init()
+    yield
+
+
+app = FastAPI(title="Spotify → YouTube Sync", lifespan=_lifespan)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-# Sehr einfacher CSRF-State-Speicher (Single-User, lokal)
-_states: set[str] = set()
+# CSRF-State fuer OAuth: signiert statt im Speicher, damit er einen Server-Neustart
+# (z.B. durch --reload waehrend der Anmeldung) uebersteht. Gueltig 15 Minuten.
+_signer = URLSafeTimedSerializer(config.SECRET_KEY, salt="oauth-state")
+_STATE_MAX_AGE = 15 * 60
 
 
-@app.on_event("startup")
-def _startup() -> None:
-    db.init()
+def _new_state(service: str) -> str:
+    return _signer.dumps({"s": service, "n": secrets.token_urlsafe(8)})
+
+
+def _state_ok(state: str | None, service: str) -> bool:
+    if not state:
+        return False
+    try:
+        data = _signer.loads(state, max_age=_STATE_MAX_AGE)
+    except BadSignature:
+        return False
+    return isinstance(data, dict) and data.get("s") == service
+
+
+def _back_with_error(msg: str) -> RedirectResponse:
+    """Zurueck zur App mit lesbarer Meldung statt rohem JSON."""
+    return RedirectResponse("/?" + urllib.parse.urlencode({"error": msg}))
+
+
+@app.middleware("http")
+async def _no_cache_ui(request: Request, call_next):
+    # Oberflaeche nie aus dem Browser-Cache laden, sonst mischt sich nach einem
+    # Update altes HTML mit neuem CSS (z.B. verschwundene Navigation).
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/review") or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.exception_handler(spotify.SpotifyApiError)
+async def _spotify_error(_req: Request, exc: spotify.SpotifyApiError):
+    # Echte Ursache an die UI weitergeben statt pauschal "nicht verbunden".
+    status = exc.status_code if 400 <= exc.status_code < 600 else 502
+    return JSONResponse({"detail": str(exc)}, status_code=status)
 
 
 # ---------------- OAuth ----------------
@@ -25,22 +69,21 @@ def _startup() -> None:
 def login_spotify():
     if not config.SPOTIFY_CLIENT_ID:
         raise HTTPException(500, "SPOTIFY_CLIENT_ID fehlt in .env")
-    state = secrets.token_urlsafe(16)
-    _states.add(state)
-    return RedirectResponse(spotify.build_auth_url(state))
+    return RedirectResponse(spotify.build_auth_url(_new_state("spotify")))
 
 
 @app.get("/callback/spotify")
 async def callback_spotify(code: str | None = None, state: str | None = None, error: str | None = None):
     if error:
-        return RedirectResponse(f"/?error=spotify_{error}")
-    if not code or state not in _states:
-        raise HTTPException(400, "Ungueltiger State/Code.")
-    _states.discard(state)
+        return _back_with_error(f"Spotify-Anmeldung abgebrochen: {error}")
+    if not code or not _state_ok(state, "spotify"):
+        return _back_with_error(
+            "Spotify-Anmeldung ist abgelaufen oder ungueltig. Bitte nochmal auf „Spotify verbinden“ klicken."
+        )
     try:
         await spotify.exchange_code(code)
     except Exception as e:  # noqa: BLE001
-        return PlainTextResponse(f"Spotify-Verbindung fehlgeschlagen:\n\n{e}", status_code=400)
+        return _back_with_error(f"Spotify-Verbindung fehlgeschlagen: {e}")
     return RedirectResponse("/?connected=spotify")
 
 
@@ -48,22 +91,21 @@ async def callback_spotify(code: str | None = None, state: str | None = None, er
 def login_youtube():
     if not config.GOOGLE_CLIENT_ID:
         raise HTTPException(500, "GOOGLE_CLIENT_ID fehlt in .env")
-    state = secrets.token_urlsafe(16)
-    _states.add(state)
-    return RedirectResponse(youtube.build_auth_url(state))
+    return RedirectResponse(youtube.build_auth_url(_new_state("youtube")))
 
 
 @app.get("/callback/youtube")
 async def callback_youtube(code: str | None = None, state: str | None = None, error: str | None = None):
     if error:
-        return RedirectResponse(f"/?error=youtube_{error}")
-    if not code or state not in _states:
-        raise HTTPException(400, "Ungueltiger State/Code.")
-    _states.discard(state)
+        return _back_with_error(f"YouTube-Anmeldung abgebrochen: {error}")
+    if not code or not _state_ok(state, "youtube"):
+        return _back_with_error(
+            "YouTube-Anmeldung ist abgelaufen oder ungueltig. Bitte nochmal auf „YouTube verbinden“ klicken."
+        )
     try:
         await youtube.exchange_code(code)
     except Exception as e:  # noqa: BLE001
-        return PlainTextResponse(f"YouTube-Verbindung fehlgeschlagen:\n\n{e}", status_code=400)
+        return _back_with_error(f"YouTube-Verbindung fehlgeschlagen: {e}")
     return RedirectResponse("/?connected=youtube")
 
 
@@ -145,33 +187,26 @@ def reset_uncertain():
 
 @app.get("/api/review")
 async def review():
-    """Nicht sicher erkannte Lieder je bereits synchronisierter Playlist,
-    aus dem lokalen Match-Cache - kostet keine YouTube-Quota."""
-    if not db.is_connected("spotify"):
-        raise HTTPException(401, "Spotify nicht verbunden.")
-    synced_ids = db.mapped_playlist_ids()
-    if not synced_ids:
-        return []
-    all_playlists = await spotify.list_playlists()
-    result = []
-    for p in all_playlists:
-        if p["id"] not in synced_ids:
-            continue
-        tracks = await spotify.get_playlist_tracks(p["id"])
-        missing = []
-        for tr in tracks:
-            cached = db.get_cached_match(tr["id"])
-            if cached and cached["status"] == "uncertain":
-                missing.append({
-                    "spotify_track_id": tr["id"],
-                    "track": tr["name"],
-                    "artist": tr["artist"],
-                    "confidence": round(cached["confidence"] or 0.0, 2),
-                    "best_guess_video_id": cached["youtube_video_id"] or None,
-                })
-        if missing:
-            result.append({"playlist_id": p["id"], "playlist_name": p["name"], "missing": missing})
-    return result
+    """Nicht sicher erkannte Lieder je bereits synchronisierter Playlist.
+    Liest aus dem lokalen Snapshot vom letzten Sync (sofort, keine Quota). Nur fuer
+    Playlists, die vor Einfuehrung des Snapshots synchronisiert wurden, wird einmalig
+    parallel bei Spotify nachgeladen und der Snapshot gespeichert."""
+    missing_ids = db.mapped_playlist_ids() - db.snapshot_playlist_ids()
+    if missing_ids:
+        if not db.is_connected("spotify"):
+            raise HTTPException(401, "Spotify nicht verbunden.")
+        names = {p["id"]: p["name"] for p in await spotify.list_playlists()}
+        sem = asyncio.Semaphore(6)
+
+        async def fill(pid: str) -> None:
+            if pid not in names:
+                return  # Playlist gibt es bei Spotify nicht mehr
+            async with sem:
+                tracks = await spotify.get_playlist_tracks(pid)
+            db.save_playlist_snapshot(pid, names[pid], tracks)
+
+        await asyncio.gather(*(fill(pid) for pid in missing_ids))
+    return db.uncertain_by_playlist()
 
 
 @app.post("/api/recheck-track")
@@ -209,6 +244,13 @@ async def cancel_sync(job_id: str, req: Request):
     if not sync.cancel(job_id, playlist_id):
         raise HTTPException(404, "Job unbekannt.")
     return {"ok": True, "scope": playlist_id or "all"}
+
+
+@app.get("/api/sync/latest")
+def sync_latest():
+    """Zuletzt gestarteter Job (oder null) - die UI nimmt ihn nach Neuladen wieder auf."""
+    jid = sync.LATEST_JOB_ID
+    return {"job_id": jid if jid in sync.JOBS else None}
 
 
 @app.get("/api/sync/{job_id}")

@@ -5,36 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fehlende Lieder – Spotify → YouTube Sync</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script>
 </head>
 <body>
-<div class="wrap">
-  <h1>Spotify → YouTube Sync</h1>
-  <p class="sub">Lieder, die die App bei einer Synchronisation nicht sicher zuordnen konnte und deshalb nicht in deine YouTube-Playlisten übernommen hat.</p>
-
-  <nav class="tabs">
-    <a href="/">Sync</a>
-    <a href="/review" class="active">Fehlende Lieder</a>
-  </nav>
+<main class="wrap">
+  <div class="page-head">
+    <h1>Fehlende Lieder</h1>
+    <p class="sub">Lieder, die beim Sync nicht sicher zugeordnet werden konnten und deshalb nicht auf YouTube gelandet sind. Prüfe sie einzeln oder lass sie beim nächsten Sync neu suchen.</p>
+  </div>
 
   <div class="card">
     <div class="row">
-      <span class="muted" id="summary">Lade …</span>
+      <b id="summary">Lade …</b>
       <span class="spacer"></span>
-      <button class="ghost mini" onclick="resetUncertain()">Alle unsicheren neu suchen lassen</button>
-      <button class="ghost" onclick="load()">Aktualisieren</button>
-    </div>
-    <div class="muted" style="margin-top:8px; font-size:12px">
-      Löscht den gemerkten Zustand aller unten gelisteten Lieder. Sie verschwinden dadurch
-      erstmal aus dieser Liste, sind aber noch nicht neu gesucht – das passiert automatisch
-      beim nächsten Sync (kostet Quota).
+      <button class="ghost" onclick="resetUncertain()" title="Vergisst den gemerkten Zustand aller unten gelisteten Lieder. Neu gesucht wird beim nächsten Sync (kostet Quota).">Alle beim nächsten Sync neu suchen</button>
+      <button class="ghost icon" id="reload-btn" onclick="load()" title="Aktualisieren" aria-label="Aktualisieren"></button>
     </div>
   </div>
 
   <div id="groups"></div>
-</div>
+</main>
 
 <script>
-function escapeHtml(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+renderAppbar('review');
+document.getElementById('reload-btn').innerHTML = ICONS.reload;
+showFlashFromUrl();
 
 function ytSearchUrl(artist, track) {
   return 'https://www.youtube.com/results?search_query=' + encodeURIComponent(`${artist} ${track}`);
@@ -49,7 +44,7 @@ async function load() {
   summary.textContent = 'Lade …';
   groups.innerHTML = '';
 
-  const s = await (await fetch('/api/status')).json();
+  const s = await fetchStatus();
   if (!s.spotify) {
     summary.textContent = 'Spotify ist nicht verbunden.';
     groups.innerHTML = `<div class="card muted">Bitte zuerst auf der <a class="link" href="/">Sync-Seite</a> Spotify verbinden.</div>`;
@@ -58,7 +53,9 @@ async function load() {
 
   const r = await fetch('/api/review');
   if (!r.ok) {
-    summary.textContent = 'Konnte nicht geladen werden.';
+    let msg = 'Konnte nicht geladen werden.';
+    try { const e = await r.json(); if (e.detail) msg = e.detail; } catch {}
+    summary.textContent = msg;
     return;
   }
   const data = await r.json();
@@ -71,12 +68,14 @@ async function load() {
 
   const total = data.reduce((n, g) => n + g.missing.length, 0);
   summary.textContent = `${total} fehlende Lieder in ${data.length} Playlist(en)`;
+  const nb = document.getElementById('nav-review-count');
+  nb.textContent = total; nb.classList.toggle('hidden', !total);
 
   for (const g of data) {
     const card = document.createElement('div');
     card.className = 'card pl-group';
     const heading = document.createElement('h3');
-    heading.innerHTML = `${escapeHtml(g.playlist_name)} <span class="muted count">(${g.missing.length})</span>`;
+    heading.innerHTML = `${escapeHtml(g.playlist_name)} <span class="count-badge count">${g.missing.length}</span>`;
     card.appendChild(heading);
     for (const m of g.missing) {
       card.appendChild(buildRow(m, heading));
@@ -90,7 +89,7 @@ async function resetUncertain() {
   const r = await fetch('/api/reset-uncertain', { method: 'POST' });
   const { cleared } = await r.json();
   await load();
-  alert(`${cleared} Lieder zurückgesetzt. Führe einen Sync aus, damit sie neu gesucht werden.`);
+  toast(`${cleared} Lieder zurückgesetzt. Sie werden beim nächsten Sync neu gesucht.`, 'ok');
 }
 
 function syncSettings() {
@@ -147,13 +146,14 @@ function buildRow(m, heading) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ spotify_track_id: m.spotify_track_id, min_confidence: minConfidence(), use_ai: withAi }),
       });
-      if (!r.ok) { alert('Neu-Prüfung fehlgeschlagen: ' + (await r.text())); recheckBtn.disabled = false; recheckBtn.textContent = 'Neu prüfen'; return; }
+      if (!r.ok) { toast('Neu-Prüfung fehlgeschlagen: ' + await errorText(r, r.statusText), 'err'); recheckBtn.disabled = false; recheckBtn.textContent = 'Neu prüfen'; return; }
       const res = await r.json();
       if (res.certain) {
         row.remove();
         const countEl = heading.querySelector('.count');
         const n = Math.max(0, parseInt(countEl.textContent.replace(/\D/g, ''), 10) - 1);
-        countEl.textContent = `(${n})`;
+        countEl.textContent = `${n}`;
+        toast(`„${m.artist} – ${m.track}“ gefunden und übernommen.`, 'ok');
         const summary = document.getElementById('summary');
         const m2 = summary.textContent.match(/^(\d+)/);
         if (m2) summary.textContent = summary.textContent.replace(/^\d+/, Math.max(0, parseInt(m2[1], 10) - 1));
@@ -166,7 +166,7 @@ function buildRow(m, heading) {
         recheckBtn.textContent = 'Neu prüfen';
       }
     } catch (e) {
-      alert('Neu-Prüfung fehlgeschlagen: ' + e);
+      toast('Neu-Prüfung fehlgeschlagen: ' + e, 'err');
       recheckBtn.disabled = false;
       recheckBtn.textContent = 'Neu prüfen';
     }

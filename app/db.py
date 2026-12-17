@@ -30,6 +30,22 @@ CREATE TABLE IF NOT EXISTS playlist_map (
     youtube_playlist_id TEXT NOT NULL
 );
 
+-- Lokale Kopie der Playlist-Inhalte vom letzten Sync, damit "Fehlende Lieder"
+-- ohne Spotify-Abfragen sofort geladen werden kann.
+CREATE TABLE IF NOT EXISTS playlist_snapshot (
+    spotify_playlist_id TEXT PRIMARY KEY,
+    name                TEXT,
+    synced_at           INTEGER
+);
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    spotify_playlist_id TEXT NOT NULL,
+    pos                 INTEGER NOT NULL,
+    spotify_track_id    TEXT NOT NULL,
+    track               TEXT,
+    artist              TEXT,
+    PRIMARY KEY (spotify_playlist_id, pos)
+);
+
 CREATE TABLE IF NOT EXISTS quota_log (
     day   TEXT PRIMARY KEY,   -- YYYY-MM-DD (Pacific)
     units INTEGER NOT NULL
@@ -115,6 +131,12 @@ def save_match(spotify_track_id: str, youtube_video_id: str, title: str,
         )
 
 
+def forget_match(spotify_track_id: str) -> None:
+    """Cache-Eintrag verwerfen, damit beim naechsten Sync neu gesucht wird."""
+    with _conn() as con:
+        con.execute("DELETE FROM track_map WHERE spotify_track_id=?", (spotify_track_id,))
+
+
 def clear_uncertain() -> int:
     """Loescht alle als 'uncertain' gemerkten Treffer -> werden naechstes Mal neu gesucht."""
     with _conn() as con:
@@ -146,6 +168,51 @@ def mapped_playlist_ids() -> set[str]:
     with _conn() as con:
         rows = con.execute("SELECT spotify_playlist_id FROM playlist_map").fetchall()
         return {r["spotify_playlist_id"] for r in rows}
+
+
+# ---------- Playlist-Snapshot (fuer schnelle "Fehlende Lieder"-Seite) ----------
+def save_playlist_snapshot(spotify_playlist_id: str, name: str, tracks: list[dict]) -> None:
+    with _conn() as con:
+        con.execute(
+            "INSERT INTO playlist_snapshot(spotify_playlist_id, name, synced_at) VALUES(?,?,?) "
+            "ON CONFLICT(spotify_playlist_id) DO UPDATE SET name=excluded.name, synced_at=excluded.synced_at",
+            (spotify_playlist_id, name, int(time.time())),
+        )
+        con.execute("DELETE FROM playlist_tracks WHERE spotify_playlist_id=?", (spotify_playlist_id,))
+        con.executemany(
+            "INSERT INTO playlist_tracks(spotify_playlist_id, pos, spotify_track_id, track, artist) VALUES(?,?,?,?,?)",
+            [(spotify_playlist_id, i, t["id"], t.get("name", ""), t.get("artist", "")) for i, t in enumerate(tracks)],
+        )
+
+
+def snapshot_playlist_ids() -> set[str]:
+    with _conn() as con:
+        return {r["spotify_playlist_id"] for r in con.execute("SELECT spotify_playlist_id FROM playlist_snapshot")}
+
+
+def uncertain_by_playlist() -> list[dict]:
+    """Alle unsicheren Lieder je Playlist in einer einzigen Abfrage (ohne Spotify/YouTube)."""
+    with _conn() as con:
+        rows = con.execute(
+            "SELECT s.spotify_playlist_id, s.name AS playlist_name, t.spotify_track_id, t.track, t.artist, "
+            "       m.confidence, m.youtube_video_id "
+            "FROM playlist_snapshot s "
+            "JOIN playlist_tracks t ON t.spotify_playlist_id = s.spotify_playlist_id "
+            "JOIN track_map m ON m.spotify_track_id = t.spotify_track_id AND m.status = 'uncertain' "
+            "ORDER BY s.name COLLATE NOCASE, t.pos"
+        ).fetchall()
+    groups: dict[str, dict] = {}
+    for r in rows:
+        g = groups.setdefault(r["spotify_playlist_id"], {
+            "playlist_id": r["spotify_playlist_id"], "playlist_name": r["playlist_name"], "missing": []})
+        if any(m["spotify_track_id"] == r["spotify_track_id"] for m in g["missing"]):
+            continue
+        g["missing"].append({
+            "spotify_track_id": r["spotify_track_id"], "track": r["track"], "artist": r["artist"],
+            "confidence": round(r["confidence"] or 0.0, 2),
+            "best_guess_video_id": r["youtube_video_id"] or None,
+        })
+    return list(groups.values())
 
 
 # ---------- Quota ----------

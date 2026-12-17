@@ -12,6 +12,10 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/youtube/v3"
 
+class AuthError(RuntimeError):
+    """YouTube-Anmeldung fehlt oder ist ungueltig - betrifft den ganzen Sync."""
+
+
 # Quota-Kosten je Methode (Stand 2026)
 COST_SEARCH = 100
 COST_LIST = 1
@@ -68,7 +72,7 @@ async def exchange_code(code: str) -> None:
 async def _refresh() -> None:
     tok = db.get_token("youtube")
     if not tok or not tok["refresh_token"]:
-        raise RuntimeError("YouTube nicht verbunden (kein refresh_token).")
+        raise AuthError("YouTube nicht verbunden (kein refresh_token). Bitte YouTube neu verbinden.")
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(TOKEN_URL, data={
             "refresh_token": tok["refresh_token"],
@@ -78,9 +82,9 @@ async def _refresh() -> None:
         })
         if r.status_code != 200:
             db.disconnect("youtube")
-            raise RuntimeError(
-                f"Google Token-Refresh fehlgeschlagen ({r.status_code}): "
-                f"{_token_error_details(r)}. Bitte erneut mit YouTube verbinden."
+            raise AuthError(
+                f"YouTube-Anmeldung abgelaufen oder widerrufen ({r.status_code}): "
+                f"{_token_error_details(r)}. Bitte YouTube neu verbinden."
             )
         t = r.json()
         db.save_token("youtube", t["access_token"], t.get("refresh_token"), t["expires_in"])
@@ -89,7 +93,7 @@ async def _refresh() -> None:
 async def _token() -> str:
     tok = db.get_token("youtube")
     if not tok:
-        raise RuntimeError("YouTube nicht verbunden.")
+        raise AuthError("YouTube nicht verbunden. Bitte YouTube neu verbinden.")
     if tok["expires_at"] <= int(time.time()):
         await _refresh()
         tok = db.get_token("youtube")
@@ -184,6 +188,10 @@ class YouTubeApiError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class VideoUnavailable(YouTubeApiError):
+    """Video existiert nicht mehr, ist privat oder gesperrt - betrifft nur diesen Song."""
 
 
 # ---------- Suche / Matching-Daten ----------
@@ -290,6 +298,10 @@ async def add_to_playlist(youtube_playlist_id: str, video_id: str) -> None:
             # Trotz Wiederholungen weiter im Konflikt -> Video ist vermutlich bereits
             # in der Playlist (Wettlauf mit einem parallelen Versuch). Kein harter Fehler.
             return
+        if e.status_code == 404 or (e.status_code == 403 and "video" in str(e).lower()):
+            # Video geloescht/privat/gesperrt (z.B. veralteter Cache-Eintrag) ->
+            # nur dieses Lied ueberspringen, nicht die ganze Playlist.
+            raise VideoUnavailable(str(e), e.status_code) from e
         raise
 
 

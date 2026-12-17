@@ -3,373 +3,453 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spotify → YouTube Sync</title>
+<title>Playlist Sync – Spotify → YouTube</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script>
 </head>
 <body>
-<div class="wrap">
-  <h1>Spotify → YouTube Sync</h1>
-  <p class="sub">Einseitige Synchronisation. Spotify ist die Quelle der Wahrheit – Änderungen auf YouTube fließen nie zurück.</p>
-
-  <nav class="tabs">
-    <a href="/" class="active">Sync</a>
-    <a href="/review">Fehlende Lieder</a>
-  </nav>
-
-  <div class="card">
-    <div class="row">
-      <span id="sp-pill" class="pill off">Spotify: nicht verbunden</span>
-      <button class="sp" id="sp-connect" onclick="location.href='/login/spotify'">Spotify verbinden</button>
-      <span id="yt-pill" class="pill off">YouTube: nicht verbunden</span>
-      <button class="yt" id="yt-connect" onclick="location.href='/login/youtube'">YouTube verbinden</button>
-      <span class="spacer"></span>
-      <span class="muted" id="quota">Quota: –</span>
-    </div>
+<main class="wrap">
+  <div class="page-head">
+    <h1>Spotify → YouTube</h1>
+    <p class="sub">Wähle Playlists aus und spiegle sie nach YouTube. Spotify ist die Quelle der Wahrheit, Änderungen auf YouTube fließen nie zurück.</p>
   </div>
 
-  <div class="card" id="pl-card" style="display:none">
-    <div class="row">
-      <button class="ghost" onclick="loadPlaylists()">Playlists neu laden</button>
-      <span class="spacer"></span>
-      <button id="sync-btn" onclick="startSync()" disabled>Auswahl synchronisieren</button>
+  <!-- Onboarding, solange nicht beide Dienste verbunden sind -->
+  <section class="card hidden" id="onboard">
+    <h2>In zwei Schritten startklar</h2>
+    <div class="onboard">
+      <div class="step" id="step-sp">
+        <span class="num">1</span>
+        <h3>Spotify verbinden</h3>
+        <p>Nur Lesezugriff auf deine Playlists.</p>
+        <button class="connect" onclick="location.href='/login/spotify'">Spotify verbinden</button>
+      </div>
+      <div class="step" id="step-yt">
+        <span class="num">2</span>
+        <h3>YouTube verbinden</h3>
+        <p>Zum Anlegen und Pflegen der gespiegelten Playlists.</p>
+        <button class="connect" onclick="location.href='/login/youtube'">YouTube verbinden</button>
+      </div>
     </div>
+  </section>
 
-    <div class="opts">
-      <label>Mindest-Trefferqualität: <span id="conf-val">55%</span>
-        <input type="range" id="conf" min="0.3" max="0.9" step="0.05" value="0.55" oninput="confVal()">
-      </label>
-    </div>
+  <div class="layout" id="main" hidden>
+    <!-- Playlists inkl. Live-Status je Zeile -->
+    <section class="card list-card">
+      <div class="list-head">
+        <div class="search">
+          <span aria-hidden="true" id="search-ic"></span>
+          <input id="q" type="search" placeholder="Playlists durchsuchen …" autocomplete="off" aria-label="Playlists durchsuchen">
+          <kbd>/</kbd>
+        </div>
+        <div class="seg" role="tablist" aria-label="Filter" id="filters">
+          <button data-f="all" class="active">Alle <span class="muted" id="cnt-all"></span></button>
+          <button data-f="sel">Ausgewählt <span class="muted" id="cnt-sel"></span></button>
+          <button data-f="issues">Probleme <span class="muted" id="cnt-issues"></span></button>
+        </div>
+        <button class="ghost icon" id="reload-btn" title="Playlists neu von Spotify laden" aria-label="Playlists neu laden"></button>
+      </div>
+      <div class="cols list-cols">
+        <input type="checkbox" class="cb" id="all" title="Alle sichtbaren auswählen" aria-label="Alle sichtbaren auswählen">
+        <span>#</span><span>Playlist</span><span>Status</span>
+      </div>
+      <div id="pl-body"><div class="empty">Lade Playlists …</div></div>
+    </section>
 
-    <div class="opts">
-      <label title="Lokales KI-Modell prüft unsichere Treffer zusätzlich zur normalen Erkennung. Läuft komplett offline auf diesem Rechner, dauert aber ca. 10-20 Sekunden pro unsicherem Song.">
-        <input type="checkbox" id="use-ai" onchange="useAiChanged()"> KI-Unterstützung für unsichere Treffer nutzen
-      </label>
-      <span class="muted" id="ai-hint"></span>
-    </div>
-    <div class="row" id="ai-progress-row" style="display:none; margin:-4px 0 12px">
-      <div class="progress-bar"><div class="progress-fill" id="ai-progress-fill"></div></div>
-      <span class="muted" id="ai-progress-text"></span>
-    </div>
-
-    <div class="opts">
-      <label><input type="checkbox" id="remove" checked> Extra-Videos auf YouTube entfernen (exakte Spiegelung)</label>
-    </div>
-
-    <div class="row" style="margin-bottom:6px">
-      <label class="muted"><input type="checkbox" id="all" onchange="toggleAll()"> alle auswählen</label>
-    </div>
-
-    <table>
-      <thead><tr><th></th><th>#</th><th>Name</th><th>Tracks</th></tr></thead>
-      <tbody id="pl-body"></tbody>
-    </table>
+    <!-- Einstellungen -->
+    <aside class="side">
+      <section class="card">
+        <h2>Einstellungen</h2>
+        <div class="field">
+          <div class="field-label"><span>Trefferqualität</span><span class="val" id="conf-val">55%</span></div>
+          <input type="range" id="conf" min="0.3" max="0.9" step="0.05" value="0.55" aria-describedby="conf-hint">
+          <div class="range-scale"><span>mehr Treffer</span><span>nur sichere</span></div>
+          <div class="hint" id="conf-hint">Lieder unter diesem Wert werden nicht übernommen, sondern unter „Fehlende Lieder“ zur Prüfung gesammelt.</div>
+        </div>
+        <div class="field">
+          <label class="toggle">
+            <input type="checkbox" id="use-ai"><span class="sw"></span>
+            <span><span class="t">KI-Prüfung</span><div class="hint" id="ai-hint">Ein lokales Modell bewertet unsichere Treffer nach. Läuft offline, ca. 10–20 s pro Lied.</div></span>
+          </label>
+          <div class="row hidden" id="ai-progress-row" style="margin-top:10px">
+            <div class="progress-bar"><div class="progress-fill" id="ai-progress-fill"></div></div>
+            <span class="muted" id="ai-progress-text"></span>
+          </div>
+        </div>
+        <div class="field">
+          <label class="toggle">
+            <input type="checkbox" id="remove" checked><span class="sw"></span>
+            <span><span class="t">Exakt spiegeln</span><div class="hint">Videos, die nicht (mehr) in der Spotify-Playlist sind, werden auf YouTube entfernt.</div></span>
+          </label>
+        </div>
+      </section>
+      <section class="card">
+        <details class="log" id="log-box">
+          <summary>Protokoll</summary>
+          <pre id="job-log">Noch kein Sync gestartet.</pre>
+        </details>
+      </section>
+    </aside>
   </div>
+</main>
 
-  <div class="card" id="job-card" style="display:none">
-    <div class="row">
-      <span class="banner"><span id="job-spin" class="spin"></span><b id="job-state">Synchronisiere …</b></span>
-      <span class="muted" id="job-progress"></span>
-      <span class="spacer"></span>
-      <span class="muted" id="job-quota"></span>
-      <button class="ghost mini" id="retry-btn" style="display:none" onclick="retryFailed()">Fehlgeschlagene erneut versuchen</button>
-      <button class="danger mini" id="cancel-all" onclick="cancelAll()">Alles abbrechen</button>
-    </div>
-
-    <div id="queue" style="margin-top:12px"></div>
-
-    <div id="review-box"></div>
-
-    <details style="margin-top:12px">
-      <summary class="muted" style="cursor:pointer">Detailliertes Log anzeigen</summary>
-      <pre id="job-log"></pre>
-    </details>
+<!-- Schwebende Aktionsleiste -->
+<div class="actionbar hidden" id="actionbar" role="region" aria-label="Synchronisation">
+  <div class="info">
+    <div class="l1"><span class="spin hidden" id="ab-spin"></span><b id="ab-title"></b></div>
+    <span class="muted" id="ab-sub"></span>
+    <div class="big-prog hidden" id="ab-prog"><i id="ab-prog-fill"></i></div>
   </div>
+  <button class="ghost hidden" id="retry-btn"></button>
+  <button class="danger hidden" id="cancel-all">Alles abbrechen</button>
+  <button class="big" id="sync-btn" disabled></button>
 </div>
 
 <script>
+renderAppbar('sync');
+document.getElementById('search-ic').outerHTML = ICONS.search;
+document.getElementById('reload-btn').innerHTML = ICONS.reload;
+document.getElementById('sync-btn').innerHTML = ICONS.sync + '<span>Synchronisieren</span>';
+document.getElementById('retry-btn').innerHTML = ICONS.retry + '<span>Fehlgeschlagene wiederholen</span>';
+
+let status = { spotify: false, youtube: false };
 let playlists = [];
+let selected = new Set(syncSettings().selectedPlaylists || []);
+let filter = 'all';
+let job = null;            // zuletzt geladener Job-Stand
+let jobId = null;
+let watchedRunning = false;
 
+const $ = id => document.getElementById(id);
+const isRunning = () => job && job.state === 'running';
+
+// ---------- Verbindung ----------
 async function refreshStatus() {
-  const s = await (await fetch('/api/status')).json();
-  setPill('sp', 'Spotify', s.spotify);
-  setPill('yt', 'YouTube', s.youtube);
-  document.getElementById('quota').textContent =
-    `Quota heute (geschätzt): ${s.quota_used_today} / ${s.quota_limit}`;
-  document.getElementById('sp-connect').style.display = s.spotify ? 'none' : '';
-  document.getElementById('yt-connect').style.display = s.youtube ? 'none' : '';
-  if (s.spotify) { document.getElementById('pl-card').style.display = ''; if (!playlists.length) loadPlaylists(); }
-  return s;
-}
-function setPill(id, label, on) {
-  const e = document.getElementById(id + '-pill');
-  e.textContent = `${label}: ${on ? 'verbunden' : 'nicht verbunden'}`;
-  e.className = 'pill ' + (on ? 'on' : 'off');
+  status = await fetchStatus();
+  const both = status.spotify && status.youtube;
+  $('onboard').classList.toggle('hidden', both);
+  $('step-sp').classList.toggle('done', status.spotify);
+  $('step-yt').classList.toggle('done', status.youtube);
+  $('step-sp').querySelector('button').classList.toggle('hidden', status.spotify);
+  $('step-yt').querySelector('button').classList.toggle('hidden', status.youtube);
+  $('main').hidden = !status.spotify;
+  if (status.spotify && !playlists.length) loadPlaylists();
+  renderActionbar();
 }
 
-const SETTINGS_KEY = 'syncSettings';
-function loadSettings() {
-  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; }
-  catch { return {}; }
-}
-function saveSettings(patch) {
-  const s = loadSettings();
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...s, ...patch }));
-}
-
+// ---------- Playlists ----------
 async function loadPlaylists() {
-  const r = await fetch('/api/playlists');
-  if (!r.ok) { alert('Spotify zuerst verbinden.'); return; }
-  playlists = await r.json();
-  const body = document.getElementById('pl-body');
-  body.innerHTML = '';
-  const savedSelection = new Set(loadSettings().selectedPlaylists || []);
-  for (const p of playlists) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td><input type="checkbox" class="pick" value="${p.id}" onchange="updateBtn()"></td>
-      <td class="num">${p.index}.</td><td>${escapeHtml(p.name)}</td><td class="muted">${p.tracks_total}</td>`;
-    body.appendChild(tr);
-    if (savedSelection.has(p.id)) tr.querySelector('.pick').checked = true;
+  $('reload-btn').disabled = true;
+  try {
+    const r = await fetch('/api/playlists');
+    if (!r.ok) {
+      toast(await errorText(r, 'Playlists konnten nicht geladen werden.'), 'err');
+      if (r.status === 401) refreshStatus();
+      return;
+    }
+    playlists = await r.json();
+    const ids = new Set(playlists.map(p => p.id));
+    selected = new Set([...selected].filter(id => ids.has(id)));
+    renderList();
+  } finally {
+    $('reload-btn').disabled = false;
   }
-  updateBtn();
 }
 
-function toggleAll() {
-  const on = document.getElementById('all').checked;
-  document.querySelectorAll('.pick').forEach(c => c.checked = on);
-  updateBtn();
+function jobItem(id) {
+  return job ? job.queue.find(q => q.spotify_id === id) : null;
 }
-function updateBtn() {
-  const all = [...document.querySelectorAll('.pick')];
-  const sel = all.filter(c => c.checked);
-  const ytOn = document.getElementById('yt-pill').classList.contains('on');
-  document.getElementById('sync-btn').disabled = sel.length === 0 || !ytOn;
-  document.getElementById('all').checked = all.length > 0 && sel.length === all.length;
-  saveSettings({ selectedPlaylists: sel.map(c => c.value) });
+function hasIssue(it) {
+  return it && (it.status === 'error' || it.status === 'stopped' || it.review > 0 || it.skipped > 0);
 }
+
+function visiblePlaylists() {
+  const q = $('q').value.trim().toLocaleLowerCase('de');
+  return playlists.filter(p => {
+    if (q && !p.name.toLocaleLowerCase('de').includes(q)) return false;
+    if (filter === 'sel') return selected.has(p.id);
+    if (filter === 'issues') return hasIssue(jobItem(p.id));
+    return true;
+  });
+}
+
+const BADGE = { queued: ['b-queued', 'Wartet'], running: ['b-running', 'Läuft'], done: ['b-done', 'Fertig'],
+                cancelled: ['b-cancelled', 'Abgebrochen'], stopped: ['b-stopped', 'Gestoppt'], error: ['b-error', 'Fehler'] };
+
+function statusHtml(it) {
+  if (!it) return '';
+  const [cls, label] = BADGE[it.status] || ['b-queued', it.status];
+  let h = '';
+  if (it.status === 'running') {
+    const total = it.total || 0;
+    const writing = it.phase === 'writing';
+    const pct = total ? Math.round((it.processed || 0) / total * 100) : 0;
+    const txt = writing ? 'schreibe nach YouTube' : total ? `${it.processed || 0} / ${total} Lieder` : 'lade Lieder';
+    h += `<span class="mini-prog"><span class="bar ${writing || !total ? 'indet' : ''}"><i style="width:${pct}%"></i></span>${txt}</span>`;
+  } else if (it.status === 'done' || it.status === 'cancelled') {
+    const parts = [];
+    if (it.added) parts.push(`<span class="stat add" title="Neu auf YouTube hinzugefügt">+${it.added}</span>`);
+    if (it.removed) parts.push(`<span class="stat rem" title="Von YouTube entfernt">−${it.removed}</span>`);
+    if (it.skipped) parts.push(`<span class="stat skip" title="Video nicht mehr verfügbar, wird beim nächsten Sync neu gesucht">${it.skipped} übersprungen</span>`);
+    if (it.review) parts.push(`<a class="stat rev" href="/review" title="Nicht sicher erkannt – prüfen">${it.review} prüfen</a>`);
+    if (!parts.length && it.status === 'done') parts.push('<span class="stat">aktuell</span>');
+    h += parts.join('');
+  } else if (it.status === 'error' || it.status === 'stopped') {
+    if (it.error) h += `<span class="err-text" title="${escapeHtml(it.error)}">${escapeHtml(it.error)}</span>`;
+  }
+  h += `<span class="badge ${cls}">${label}</span>`;
+  if (isRunning() && (it.status === 'queued' || it.status === 'running'))
+    h += `<button class="x-btn" data-cancel="${escapeHtml(it.spotify_id)}" title="Diese Playlist abbrechen" aria-label="Abbrechen">${ICONS.x}</button>`;
+  return h;
+}
+
+function renderList() {
+  const body = $('pl-body');
+  const vis = visiblePlaylists();
+  const running = isRunning();
+  if (!playlists.length) { body.innerHTML = '<div class="empty">Keine Playlists gefunden.</div>'; }
+  else if (!vis.length) { body.innerHTML = '<div class="empty">Keine Playlist passt zu Suche/Filter.</div>'; }
+  else {
+    body.innerHTML = vis.map(p => {
+      const it = jobItem(p.id);
+      const sel = selected.has(p.id);
+      const cls = ['pl-row', 'cols', sel ? 'sel' : '', it?.status === 'running' ? 'is-running' : '',
+                   it?.status === 'error' ? 'is-error' : ''].join(' ');
+      return `<div class="${cls}" data-id="${escapeHtml(p.id)}">
+        <input type="checkbox" class="cb pick" ${sel ? 'checked' : ''} ${running ? 'disabled' : ''} aria-label="${escapeHtml(p.name)} auswählen">
+        <span class="pl-idx">${p.index}</span>
+        <span class="pl-name"><span class="n" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+          <span class="m">${p.tracks_total} Lieder</span></span>
+        <span class="pl-status">${statusHtml(it)}</span>
+      </div>`;
+    }).join('');
+  }
+  // Kopf-Checkbox + Zaehler
+  const visSel = vis.filter(p => selected.has(p.id)).length;
+  const all = $('all');
+  all.checked = vis.length > 0 && visSel === vis.length;
+  all.indeterminate = visSel > 0 && visSel < vis.length;
+  all.disabled = running;
+  $('cnt-all').textContent = playlists.length;
+  $('cnt-sel').textContent = selected.size;
+  const issues = job ? job.queue.filter(hasIssue).length : 0;
+  $('cnt-issues').textContent = issues || '';
+  renderActionbar();
+}
+
+$('pl-body').addEventListener('click', e => {
+  const cancel = e.target.closest('[data-cancel]');
+  if (cancel) { cancelOne(cancel.dataset.cancel); return; }
+  if (e.target.closest('a')) return;
+  const row = e.target.closest('.pl-row');
+  if (!row || isRunning()) return;
+  const id = row.dataset.id;
+  selected.has(id) ? selected.delete(id) : selected.add(id);
+  persistSelection();
+  renderList();
+});
+$('all').addEventListener('change', () => {
+  const on = $('all').checked;
+  for (const p of visiblePlaylists()) on ? selected.add(p.id) : selected.delete(p.id);
+  persistSelection();
+  renderList();
+});
+$('filters').addEventListener('click', e => {
+  const b = e.target.closest('button[data-f]');
+  if (!b) return;
+  filter = b.dataset.f;
+  $('filters').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+  renderList();
+});
+$('q').addEventListener('input', renderList);
+$('reload-btn').addEventListener('click', loadPlaylists);
+document.addEventListener('keydown', e => {
+  if (e.key === '/' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('q').focus(); }
+  if (e.key === 'Escape' && document.activeElement === $('q')) { $('q').value = ''; renderList(); $('q').blur(); }
+});
+function persistSelection() { saveSyncSettings({ selectedPlaylists: [...selected] }); }
+
+// ---------- Aktionsleiste ----------
+function renderActionbar() {
+  const ab = $('actionbar');
+  if (!status.spotify) { ab.classList.add('hidden'); return; }
+  ab.classList.remove('hidden');
+  const running = isRunning();
+  $('ab-spin').classList.toggle('hidden', !running);
+  $('cancel-all').classList.toggle('hidden', !running);
+  $('sync-btn').classList.toggle('hidden', running);
+  $('ab-prog').classList.toggle('hidden', !job);
+
+  if (job) {
+    const total = job.queue.length;
+    const done = job.queue.filter(q => ['done', 'cancelled', 'error', 'stopped'].includes(q.status)).length;
+    $('ab-prog-fill').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+  }
+  const failed = job ? job.queue.filter(q => q.status === 'error' || q.status === 'stopped').length : 0;
+  $('retry-btn').classList.toggle('hidden', running || !failed);
+
+  if (running) {
+    const cur = job.queue.find(q => q.status === 'running');
+    const total = job.queue.length;
+    const done = job.queue.filter(q => ['done', 'cancelled', 'error', 'stopped'].includes(q.status)).length;
+    $('ab-title').textContent = cur ? `Synchronisiere „${cur.name}“` : 'Synchronisiere …';
+    $('ab-sub').textContent = `${done} von ${total} Playlists erledigt · läuft im Hintergrund weiter, auch wenn du die Seite schließt`;
+    return;
+  }
+  const n = selected.size;
+  $('ab-title').textContent = n ? `${n} ${n === 1 ? 'Playlist' : 'Playlists'} ausgewählt` : 'Keine Playlist ausgewählt';
+  if (job) {
+    const c = s => job.queue.filter(q => q.status === s).length;
+    const review = job.queue.reduce((a, q) => a + (q.review || 0), 0);
+    const bits = [`${c('done')} fertig`];
+    if (c('error')) bits.push(`${c('error')} Fehler`);
+    if (c('stopped')) bits.push(`${c('stopped')} gestoppt`);
+    if (c('cancelled')) bits.push(`${c('cancelled')} abgebrochen`);
+    if (review) bits.push(`${review} Lieder zu prüfen`);
+    const head = { done: 'Letzter Lauf abgeschlossen', cancelled: 'Letzter Lauf abgebrochen',
+                   quota: 'Tageskontingent erreicht', error: 'Letzter Lauf mit Problemen' }[job.state] || 'Letzter Lauf';
+    $('ab-sub').textContent = `${head}: ${bits.join(' · ')}`;
+  } else {
+    $('ab-sub').textContent = 'Wähle Playlists in der Liste aus – ein Klick auf die Zeile genügt.';
+  }
+  const btn = $('sync-btn');
+  btn.disabled = !n || !status.youtube;
+  btn.title = !status.youtube ? 'Zuerst YouTube verbinden' : !n ? 'Mindestens eine Playlist auswählen' : '';
+}
+
+// ---------- Sync ----------
+async function submitSync(list) {
+  if (!list.length) return;
+  const body = { playlists: list, remove_extras: $('remove').checked,
+                 min_confidence: parseFloat($('conf').value), use_ai: $('use-ai').checked };
+  const r = await fetch('/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) { toast('Sync konnte nicht gestartet werden: ' + await errorText(r, r.statusText), 'err'); return; }
+  jobId = (await r.json()).job_id;
+  watchedRunning = true;
+  poll();
+}
+$('sync-btn').addEventListener('click', () => {
+  submitSync(playlists.filter(p => selected.has(p.id)).map(p => ({ id: p.id, name: p.name })));
+});
+$('retry-btn').addEventListener('click', () => {
+  submitSync(job.queue.filter(q => q.status === 'error' || q.status === 'stopped').map(q => ({ id: q.spotify_id, name: q.name })));
+});
+$('cancel-all').addEventListener('click', async () => {
+  if (!jobId) return;
+  $('cancel-all').disabled = true;
+  await fetch(`/api/sync/${jobId}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  toast('Wird nach dem aktuellen Schritt abgebrochen …', 'info');
+});
+async function cancelOne(playlistId) {
+  if (!jobId) return;
+  await fetch(`/api/sync/${jobId}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ playlist_id: playlistId }) });
+}
+
+async function poll() {
+  if (!jobId) return;
+  let res;
+  try { res = await fetch('/api/sync/' + jobId); } catch { setTimeout(poll, 2500); return; }
+  if (!res.ok) {
+    // Server wurde neu gestartet -> Job ist weg
+    if (isRunning()) toast('Der Server wurde neu gestartet, der laufende Sync ist dabei verloren gegangen. Bitte neu starten – erledigte Lieder kommen aus dem Cache.', 'err');
+    job = null; jobId = null; renderList(); refreshStatus();
+    return;
+  }
+  job = await res.json();
+  $('cancel-all').disabled = false;
+  $('job-log').textContent = job.log.join('\n') || '…';
+  setQuota(job.quota_used_today, job.quota_limit);
+  const review = job.queue.reduce((a, q) => a + (q.review || 0), 0);
+  const nb = $('nav-review-count');
+  nb.textContent = review; nb.classList.toggle('hidden', !review);
+  renderList();
+
+  if (job.state === 'running') { watchedRunning = true; setTimeout(poll, 1000); return; }
+  if (watchedRunning) {
+    watchedRunning = false;
+    const msg = { done: 'Synchronisation abgeschlossen.', cancelled: 'Synchronisation abgebrochen.',
+                  quota: job.error || 'YouTube-Tageskontingent erreicht.', error: job.error || 'Synchronisation mit Fehlern beendet.' }[job.state];
+    toast(msg, job.state === 'done' ? 'ok' : job.state === 'cancelled' ? 'info' : 'err');
+  }
+  refreshStatus();
+}
+
+// ---------- Einstellungen ----------
 function confVal() {
-  const v = parseFloat(document.getElementById('conf').value);
-  document.getElementById('conf-val').textContent = Math.round(v * 100) + '%';
-  saveSettings({ minConfidence: v });
+  const v = parseFloat($('conf').value);
+  $('conf-val').textContent = Math.round(v * 100) + '%';
+  saveSyncSettings({ minConfidence: v });
 }
-function useAiChanged() {
-  saveSettings({ useAi: document.getElementById('use-ai').checked });
-}
+$('conf').addEventListener('input', confVal);
+$('use-ai').addEventListener('change', () => saveSyncSettings({ useAi: $('use-ai').checked }));
+$('remove').addEventListener('change', () => saveSyncSettings({ removeExtras: $('remove').checked }));
 
+const AI_DEFAULT_HINT = 'Ein lokales Modell bewertet unsichere Treffer nach. Läuft offline, ca. 10–20 s pro Lied.';
 async function checkAiStatus() {
-  const checkbox = document.getElementById('use-ai');
-  const hint = document.getElementById('ai-hint');
+  const cb = $('use-ai'), hint = $('ai-hint');
   try {
     const s = await (await fetch('/api/ai-status')).json();
     if (!s.configured) {
-      checkbox.disabled = true;
-      hint.textContent = '(nicht installiert – siehe requirements.txt)';
+      cb.disabled = true; cb.checked = false;
+      hint.textContent = 'Nicht verfügbar: llama-cpp-python ist nicht installiert.';
     } else if (!s.model_ready) {
-      checkbox.disabled = true;
-      hint.innerHTML = '(Modell noch nicht heruntergeladen – ' +
-        '<a class="link" href="#" onclick="downloadAiModel(); return false;">jetzt herunterladen, ~1,3 GB</a>)';
+      cb.disabled = true; cb.checked = false;
+      hint.innerHTML = 'Modell fehlt noch (~1,3 GB). <a href="#" id="ai-dl">Jetzt herunterladen</a>';
+      $('ai-dl').onclick = e => { e.preventDefault(); downloadAiModel(); };
     } else {
-      checkbox.disabled = false;
-      hint.textContent = '✓ Modell bereit';
+      cb.disabled = false;
+      hint.textContent = AI_DEFAULT_HINT + ' Modell bereit.';
     }
   } catch {
-    checkbox.disabled = true;
-    hint.textContent = '(Status konnte nicht geprüft werden)';
+    cb.disabled = true;
+    hint.textContent = 'Status konnte nicht geprüft werden.';
   }
 }
-
-function formatMB(bytes) {
-  return (bytes / 1e6).toFixed(0) + ' MB';
-}
-
 async function downloadAiModel() {
-  const hint = document.getElementById('ai-hint');
-  const row = document.getElementById('ai-progress-row');
-  const fill = document.getElementById('ai-progress-fill');
-  const text = document.getElementById('ai-progress-text');
-  hint.textContent = '';
-  row.style.display = '';
-  fill.style.width = '0%';
-  text.textContent = 'Starte Download …';
-  try {
-    const r = await fetch('/api/ai-download', { method: 'POST' });
-    if (!r.ok) { row.style.display = 'none'; hint.textContent = 'Download fehlgeschlagen: ' + (await r.text()); return; }
-    pollAiDownload();
-  } catch (e) {
-    row.style.display = 'none';
-    hint.textContent = 'Download fehlgeschlagen: ' + e;
-  }
+  $('ai-progress-row').classList.remove('hidden');
+  $('ai-progress-fill').style.width = '0%';
+  $('ai-progress-text').textContent = 'Starte …';
+  const r = await fetch('/api/ai-download', { method: 'POST' });
+  if (!r.ok) { $('ai-progress-row').classList.add('hidden'); toast('Download fehlgeschlagen: ' + await errorText(r, r.statusText), 'err'); return; }
+  pollAiDownload();
 }
-
 async function pollAiDownload() {
-  const row = document.getElementById('ai-progress-row');
-  const fill = document.getElementById('ai-progress-fill');
-  const text = document.getElementById('ai-progress-text');
   try {
     const s = await (await fetch('/api/ai-download-status')).json();
     if (s.status === 'downloading') {
+      $('ai-progress-row').classList.remove('hidden');
       const pct = s.total ? Math.round(s.downloaded / s.total * 100) : 0;
-      fill.style.width = pct + '%';
-      text.textContent = s.total
-        ? `Lade herunter … ${pct}% (${formatMB(s.downloaded)} / ${formatMB(s.total)})`
-        : `Lade herunter … ${formatMB(s.downloaded)}`;
+      $('ai-progress-fill').style.width = pct + '%';
+      $('ai-progress-text').textContent = s.total ? `${pct}%` : `${(s.downloaded / 1e6).toFixed(0)} MB`;
       setTimeout(pollAiDownload, 800);
-    } else if (s.status === 'done') {
-      fill.style.width = '100%';
-      text.textContent = 'Fertig, Modell bereit.';
-      setTimeout(() => { row.style.display = 'none'; }, 1500);
-      await checkAiStatus();
-    } else if (s.status === 'error') {
-      row.style.display = 'none';
-      document.getElementById('ai-hint').innerHTML = 'Download fehlgeschlagen: ' + escapeHtml(s.error || '') +
-        ' – <a class="link" href="#" onclick="downloadAiModel(); return false;">erneut versuchen</a>';
     } else {
-      row.style.display = 'none';
+      $('ai-progress-row').classList.add('hidden');
+      if (s.status === 'done') { toast('KI-Modell bereit.', 'ok'); await checkAiStatus(); }
+      if (s.status === 'error') toast('Modell-Download fehlgeschlagen: ' + (s.error || ''), 'err');
     }
-  } catch (e) {
-    row.style.display = 'none';
-    document.getElementById('ai-hint').textContent = 'Status konnte nicht geprüft werden: ' + e;
-  }
+  } catch { $('ai-progress-row').classList.add('hidden'); }
 }
 
-let currentJob = null;
-let lastQueue = [];
-
-async function submitSync(selected) {
-  if (!selected.length) return;
-  const body = { playlists: selected,
-                 remove_extras: document.getElementById('remove').checked,
-                 min_confidence: parseFloat(document.getElementById('conf').value),
-                 use_ai: document.getElementById('use-ai').checked };
-  const r = await fetch('/api/sync', { method:'POST', headers:{'Content-Type':'application/json'},
-                                       body: JSON.stringify(body) });
-  if (!r.ok) { alert('Sync-Start fehlgeschlagen: ' + (await r.text())); return; }
-  const { job_id } = await r.json();
-  currentJob = job_id;
-  document.getElementById('retry-btn').style.display = 'none';
-  const card = document.getElementById('job-card');
-  card.style.display = '';
-  card.scrollIntoView({ behavior:'smooth', block:'start' });
-  poll(job_id);
-}
-
-async function startSync() {
-  const picked = [...document.querySelectorAll('.pick:checked')];
-  const selected = picked.map(c => {
-    const p = playlists.find(x => x.id === c.value);
-    return { id: c.value, name: p ? p.name : c.value };
+// ---------- Start ----------
+(async function init() {
+  const st = syncSettings();
+  if (typeof st.minConfidence === 'number') $('conf').value = st.minConfidence;
+  if (typeof st.useAi === 'boolean') $('use-ai').checked = st.useAi;
+  if (typeof st.removeExtras === 'boolean') $('remove').checked = st.removeExtras;
+  confVal();
+  showFlashFromUrl();
+  await refreshStatus();
+  checkAiStatus().then(async () => {
+    // Nur weiterverfolgen, wenn beim Laden schon ein Modell-Download laeuft
+    try { const s = await (await fetch('/api/ai-download-status')).json(); if (s.status === 'downloading') pollAiDownload(); } catch {}
   });
-  submitSync(selected);
-}
-
-async function retryFailed() {
-  const failed = lastQueue.filter(it => it.status === 'error')
-    .map(it => ({ id: it.spotify_id, name: it.name }));
-  submitSync(failed);
-}
-
-async function cancelAll() {
-  if (!currentJob) return;
-  await fetch(`/api/sync/${currentJob}/cancel`, { method:'POST',
-    headers:{'Content-Type':'application/json'}, body:'{}' });
-}
-async function cancelOne(playlistId) {
-  if (!currentJob) return;
-  await fetch(`/api/sync/${currentJob}/cancel`, { method:'POST',
-    headers:{'Content-Type':'application/json'}, body: JSON.stringify({ playlist_id: playlistId }) });
-}
-
-const BADGE = { queued:['b-queued','wartet'], running:['b-running','läuft'],
-                done:['b-done','fertig'], cancelled:['b-cancelled','abgebrochen'],
-                stopped:['b-stopped','gestoppt'], error:['b-error','fehler'] };
-
-async function poll(jobId) {
-  const res = await fetch('/api/sync/' + jobId);
-  if (!res.ok) {
-    document.getElementById('job-spin').style.display = 'none';
-    document.getElementById('job-state').textContent =
-      'Kein laufender Job mehr (Server wurde neu gestartet). Starte den Sync neu.';
-    document.getElementById('cancel-all').style.display = 'none';
-    document.getElementById('retry-btn').style.display = 'none';
-    document.getElementById('queue').innerHTML = '';
-    currentJob = null;
-    refreshStatus();
-    return;
-  }
-  const j = await res.json();
-
-  // Kopf
-  const running = j.state === 'running';
-  document.getElementById('job-spin').style.display = running ? '' : 'none';
-  const st = { running:'Synchronisiere im Hintergrund …', done:'✓ Fertig',
-               cancelled:'⏹ Abgebrochen', quota:'⚠ Tageskontingent erreicht',
-               error:'✗ Fehler' }[j.state] || j.state;
-  document.getElementById('job-state').textContent = st;
-  document.getElementById('cancel-all').style.display = running ? '' : 'none';
-  const total = j.queue.length;
-  const fertig = j.queue.filter(q => ['done','cancelled','error','stopped'].includes(q.status)).length;
-  document.getElementById('job-progress').textContent = `${fertig}/${total} Listen verarbeitet`;
-  document.getElementById('job-quota').textContent = `Quota heute (geschätzt): ${j.quota_used_today} / ${j.quota_limit}`;
-  document.getElementById('job-log').textContent = j.log.join('\n');
-
-  lastQueue = j.queue;
-  const hasErrors = j.queue.some(it => it.status === 'error');
-  document.getElementById('retry-btn').style.display = (!running && hasErrors) ? '' : 'none';
-
-  // Warteschlange
-  const q = document.getElementById('queue');
-  q.innerHTML = '';
-  for (const it of j.queue) {
-    const [cls, label] = BADGE[it.status] || ['b-queued', it.status];
-    const stats = (it.status === 'done' || it.status === 'cancelled')
-      ? `+${it.added} / -${it.removed} · ${it.review} zu prüfen`
-      : (it.status === 'running' ? `${it.cached + it.searched} Tracks bearbeitet`
-      : (it.status === 'error' ? (it.error || 'Fehler') : ''));
-    const canCancel = running && (it.status === 'queued' || it.status === 'running');
-    const row = document.createElement('div');
-    row.className = 'qrow';
-    row.innerHTML =
-      `<span class="badge ${cls}">${label}</span>
-       <span class="qname">${escapeHtml(it.name)}</span>
-       <span class="qstats">${escapeHtml(stats)}</span>` +
-      (canCancel ? `<button class="ghost mini" data-id="${it.spotify_id}">abbrechen</button>` : '');
-    if (canCancel) row.querySelector('button').onclick = () => cancelOne(it.spotify_id);
-    q.appendChild(row);
-  }
-
-  renderReview(j.needs_review);
-
-  if (running) setTimeout(() => poll(jobId), 1200);
-  else refreshStatus();
-}
-
-function renderReview(items) {
-  const box = document.getElementById('review-box');
-  if (!items || !items.length) { box.innerHTML = ''; return; }
-  let html = `<div class="review"><b>Manuelle Prüfung nötig (${items.length})</b>
-    <div class="muted">Diese Tracks wurden nicht sicher als Original erkannt und NICHT automatisch übernommen:</div><ul>`;
-  for (const it of items)
-    html += `<li>${escapeHtml(it.track)} <span class="muted">(beste Trefferqualität ${it.confidence})</span></li>`;
-  box.innerHTML = html + '</ul></div>';
-}
-
-function escapeHtml(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-
-const initialSettings = loadSettings();
-if (typeof initialSettings.minConfidence === 'number') document.getElementById('conf').value = initialSettings.minConfidence;
-if (typeof initialSettings.useAi === 'boolean') document.getElementById('use-ai').checked = initialSettings.useAi;
-confVal();
-refreshStatus();
-checkAiStatus().then(async () => {
-  // Falls beim Neuladen der Seite bereits ein Download laeuft (z.B. Browser-Refresh
-  // waehrend des Herunterladens), Fortschrittsbalken sofort weiterlaufen lassen.
+  // Laufenden oder letzten Sync nach Neuladen der Seite wieder anzeigen
   try {
-    const s = await (await fetch('/api/ai-download-status')).json();
-    if (s.status === 'downloading') {
-      document.getElementById('ai-progress-row').style.display = '';
-      pollAiDownload();
-    }
+    const { job_id } = await (await fetch('/api/sync/latest')).json();
+    if (job_id) { jobId = job_id; poll(); }
   } catch {}
-});
+})();
 </script>
 </body>
 </html>

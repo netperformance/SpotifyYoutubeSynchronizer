@@ -2,12 +2,12 @@
 # Betrifft nur das Paket unten - alle anderen Pakete kommen weiterhin von PyPI.
 --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-httpx==0.28.1
-python-dotenv==1.0.1
+fastapi==0.168.2
+uvicorn[standard]==0.58.0
+httpx==0.29.0
+python-dotenv==1.2.4
 itsdangerous==2.2.0
-tzdata==2025.2
+tzdata==2026.6
 
 # Optionale lokale KI-Unterstuetzung fuer unsichere Treffer (siehe app/llm.py).
 # Das Modell selbst (~1.3 GB) wird NICHT hier installiert, sondern beim ersten
